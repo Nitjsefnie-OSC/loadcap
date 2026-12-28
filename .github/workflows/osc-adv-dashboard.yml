@@ -1,0 +1,27 @@
+name: OSC dashboard build
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm ci && npm run build
+        working-directory: web
+      - run: git add -A loadcap/dashboard && git diff --cached --binary > dashboard.patch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-patch
+          path: dashboard.patch
