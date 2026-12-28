@@ -1,0 +1,59 @@
+name: OSC logind sleep
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  sleep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -e .
+      - name: A suspend that does not suspend
+        run: |
+          command -v gdbus systemd-inhibit; systemctl --version | head -1; cat /sys/power/state || true
+          sudo mkdir -p /etc/systemd/system/systemd-suspend.service.d
+          printf '[Service]\nExecStart=\nExecStart=/bin/sleep 3\n' | sudo tee /etc/systemd/system/systemd-suspend.service.d/fake.conf
+          sudo systemctl daemon-reload
+          busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager InhibitDelayMaxUSec
+          busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanSuspend
+      - name: Sleep and wake
+        run: |
+          cat > train.py <<'P'
+          import time
+          from loadcap import client as lc
+          ctl = lc.init(label="train", checkpoint_dir="./ckpt", total_steps=100000)
+          state = {"step": 0, "epoch": 0, "batch": 0}
+          while True:
+              time.sleep(0.05)
+              ctl.step(state)
+          P
+          nohup python -m loadcap.server > server.log 2>&1 &
+          server=$!
+          sleep 6
+          nohup loadcap run --cpu 1 --ram 0.2 --label train -- python train.py > train.log 2>&1 &
+          sleep 8
+          show() { echo "--- $1"; date +%T.%N; python - <<'P'
+          import json, urllib.request
+          s = json.load(urllib.request.urlopen("http://127.0.0.1:7777/state"))
+          print([(j.get("label"), j.get("state"), j.get("reason"), j.get("pid")) for j in s.get("jobs", [])], s["server"].get("mac_awake"))
+          P
+          }
+          show before; systemd-inhibit --list; ps -ef | grep -E 'gdbus|systemd-inhibit|sleepwatch' | grep -v grep
+          sudo systemctl suspend || true
+          sleep 1; show "1 s later"; sleep 6; systemd-inhibit --list; show "after the wake"; sleep 4; show "4 s later"
+          cat ~/.loadcap/logs/sleepwatch.log
+          kill -TERM $server; sleep 8
+          echo "--- left after the coordinator"; ps -ef | grep -E 'gdbus|systemd-inhibit|sleepwatch' | grep -v grep || echo none
+          journalctl -u systemd-logind -u systemd-suspend --since -2min --no-pager | tail -20
+          tail -5 server.log train.log
